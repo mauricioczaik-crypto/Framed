@@ -1,56 +1,55 @@
 package com.enquadra
 
 import android.content.Context
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.RectF
+import android.graphics.*
 import android.view.MotionEvent
 import android.view.View
-import kotlin.math.max
-import kotlin.math.min
+
+fun makeNoise(): Bitmap {
+    val n = 128
+    val px = IntArray(n * n) { val v = (Math.random() * 255).toInt(); Color.rgb(v, v, v) }
+    return Bitmap.createBitmap(px, n, n, Bitmap.Config.ARGB_8888)
+}
+
+fun grainPaint(noise: Bitmap, g: Float): Paint = Paint().apply {
+    shader = BitmapShader(noise, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+    xfermode = PorterDuffXfermode(PorterDuff.Mode.OVERLAY)
+    alpha = (g * 190).toInt().coerceIn(0, 255)
+}
 
 class OverlayView(ctx: Context) : View(ctx) {
     var box: RectF? = null
     var ok = false
-    var onStart: (() -> Unit)? = null
-    var onLock: ((RectF) -> Unit)? = null
-    private var sx = 0f
-    private var sy = 0f
-    private val grid = Paint().apply { color = Color.argb(110, 255, 255, 255); strokeWidth = 2f }
+    var grid = true
+    var grain = 0f
+    var focus: PointF? = null
+    var onTap: ((Float, Float) -> Unit)? = null
+    private val nb = makeNoise()
+    private val gp = Paint().apply { color = Color.argb(110, 255, 255, 255); strokeWidth = 2f }
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 7f }
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 4f; color = Color.rgb(255, 214, 10) }
 
     override fun onDraw(c: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
-        for (i in 1..2) {
-            c.drawLine(w * i / 3f, 0f, w * i / 3f, h, grid)
-            c.drawLine(0f, h * i / 3f, w, h * i / 3f, grid)
+        if (grain > 0f) c.drawRect(0f, 0f, w, h, grainPaint(nb, grain))
+        if (grid) for (i in 1..2) {
+            c.drawLine(w * i / 3f, 0f, w * i / 3f, h, gp)
+            c.drawLine(0f, h * i / 3f, w, h * i / 3f, gp)
         }
         box?.let {
             stroke.color = if (ok) Color.rgb(123, 224, 164) else Color.rgb(255, 214, 10)
             c.drawRoundRect(it, 14f, 14f, stroke)
         }
+        focus?.let { c.drawCircle(it.x, it.y, 60f, ring) }
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                onStart?.invoke()
-                sx = e.x; sy = e.y
-                box = RectF(sx, sy, sx, sy)
-                invalidate()
-            }
-            MotionEvent.ACTION_MOVE -> {
-                box = RectF(min(sx, e.x), min(sy, e.y), max(sx, e.x), max(sy, e.y))
-                invalidate()
-            }
-            MotionEvent.ACTION_UP -> {
-                val b = box
-                if (b != null && b.width() > 80f && b.height() > 80f) onLock?.invoke(RectF(b))
-                else { box = null; invalidate() }
-            }
-            MotionEvent.ACTION_CANCEL -> { box = null; invalidate() }
+        if (e.actionMasked == MotionEvent.ACTION_UP) {
+            focus = PointF(e.x, e.y)
+            invalidate()
+            onTap?.invoke(e.x, e.y)
+            postDelayed({ focus = null; invalidate() }, 800)
         }
         return true
     }
