@@ -17,7 +17,10 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.view.Choreographer
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -54,25 +57,28 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.pow
 import kotlin.math.sqrt
 
 class MainActivity : ComponentActivity() {
     private lateinit var pv: PreviewView
     private lateinit var ov: OverlayView
-    private lateinit var hint: TextView
     private lateinit var zoomRow: LinearLayout
     private lateinit var expBar: SeekBar
     private lateinit var grainBar: SeekBar
     private lateinit var filterScroll: HorizontalScrollView
     private lateinit var tabs: LinearLayout
     private lateinit var aiBtn: TextView
+    private lateinit var cdText: TextView
+    private lateinit var flashView: View
+    private lateinit var shutterView: View
     private val fchips = ArrayList<TextView>()
     private val zchips = ArrayList<TextView>()
+    private var zHi = -1
     private var cam: Camera? = null
     private var ic: ImageCapture? = null
     private var front = false
@@ -83,6 +89,8 @@ class MainActivity : ComponentActivity() {
     private var flashI = 0
     private var timerI = 0
     private var zoom = 1f
+    private var zoomGoal = 1f
+    private var zoomRef = 1f
     private var minZ = 1f
     private var maxZ = 1f
     private var expLo = 0
@@ -92,15 +100,22 @@ class MainActivity : ComponentActivity() {
     private var lastEvT = 0L
     private var evPause = 0L
     private var zoomPause = 0L
-    private var hasBox = false
-    private val bx = RectF()
-    private var curKind = "cena"
+    private var goal: RectF? = null
+    private var goalT = 0L
+    private var alignedAt = 0L
+    private var tagName = ""
+    private var sideX = 2f / 3f
+    private var sideY = 2f / 3f
+    private var dispInit = false
+    private val disp = RectF()
+    private var lastFrameNs = 0L
     private var lastMean = .45f
     private var lastSd = .2f
     private var sug = 0
     private var lastSug = -1
     private var stable = 0
-    private var aiText = ""
+    private var labels: List<String> = emptyList()
+    @Volatile private var lastLabelT = 0L
     @Volatile private var busy = false
     @Volatile private var lastT = 0L
     private val handler = Handler(Looper.getMainLooper())
@@ -108,13 +123,34 @@ class MainActivity : ComponentActivity() {
     private val ana = Executors.newSingleThreadExecutor()
     private val noise by lazy { makeNoise() }
     private val hideExp = Runnable { expBar.visibility = View.GONE }
-    private val names = listOf("Original", "Brilhante", "Cinematográfico", "Cardiff", "Moderno", "P&B", "Sépia", "Vintage", "Frio", "Quente")
+    private val names = listOf("Original", "Brilhante", "Cinematográfico", "Cardiff", "Moderno", "P&B", "Sépia", "Vintage", "Frio", "Quente", "Paisagem", "Interior")
     private val faceDet by lazy { FaceDetection.getClient(FaceDetectorOptions.Builder().setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST).build()) }
     private val objDet by lazy { ObjectDetection.getClient(ObjectDetectorOptions.Builder().setDetectorMode(ObjectDetectorOptions.STREAM_MODE).enableMultipleObjects().build()) }
     private val labeler by lazy { ImageLabeling.getClient(ImageLabelerOptions.DEFAULT_OPTIONS) }
 
+    private val pt = mapOf(
+        "car" to "Carro", "vehicle" to "Veículo", "land vehicle" to "Veículo", "motor vehicle" to "Veículo", "wheel" to "Roda", "tire" to "Pneu",
+        "bicycle" to "Bicicleta", "motorcycle" to "Moto", "bus" to "Ônibus", "truck" to "Caminhão", "boat" to "Barco", "ship" to "Navio", "airplane" to "Avião",
+        "person" to "Pessoa", "face" to "Rosto", "smile" to "Sorriso", "dog" to "Cachorro", "cat" to "Gato", "bird" to "Pássaro", "animal" to "Animal", "pet" to "Pet",
+        "plant" to "Planta", "flower" to "Flor", "tree" to "Árvore", "grass" to "Grama", "forest" to "Floresta", "garden" to "Jardim",
+        "sky" to "Céu", "cloud" to "Nuvem", "sea" to "Mar", "ocean" to "Oceano", "water" to "Água", "beach" to "Praia", "lake" to "Lago", "mountain" to "Montanha", "snow" to "Neve", "sunset" to "Pôr do sol",
+        "building" to "Prédio", "house" to "Casa", "tower" to "Torre", "bridge" to "Ponte", "road" to "Rua", "street" to "Rua", "city" to "Cidade", "architecture" to "Arquitetura",
+        "food" to "Comida", "dish" to "Prato", "fruit" to "Fruta", "cake" to "Bolo", "pizza" to "Pizza", "drink" to "Bebida", "coffee" to "Café", "cup" to "Copo", "bottle" to "Garrafa",
+        "table" to "Mesa", "chair" to "Cadeira", "furniture" to "Móvel", "couch" to "Sofá", "bed" to "Cama", "room" to "Cômodo", "window" to "Janela", "door" to "Porta",
+        "book" to "Livro", "laptop" to "Notebook", "computer" to "Computador", "television" to "TV", "toy" to "Brinquedo", "shoe" to "Sapato", "clothing" to "Roupa", "hat" to "Chapéu"
+    )
+
+    private val frame = object : Choreographer.FrameCallback {
+        override fun doFrame(ns: Long) {
+            val dt = if (lastFrameNs == 0L) .016f else ((ns - lastFrameNs) / 1e9f).coerceIn(.001f, .05f)
+            lastFrameNs = ns
+            tick(dt)
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
     private val askCam = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-        if (ok) start() else hint.text = "Sem permissão da câmera. Ative nas configurações."
+        if (ok) start() else toast("Sem permissão da câmera. Ative nas configurações.")
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -166,6 +202,8 @@ class MainActivity : ComponentActivity() {
             7 -> { m.setSaturation(.75f); m.postConcat(ColorMatrix(floatArrayOf(1f, 0f, 0f, 0f, 18f, 0f, .95f, 0f, 0f, 10f, 0f, 0f, .82f, 0f, 6f, 0f, 0f, 0f, 1f, 0f))) }
             8 -> m.set(floatArrayOf(.92f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 1.15f, 0f, 8f, 0f, 0f, 0f, 1f, 0f))
             9 -> m.set(floatArrayOf(1.12f, 0f, 0f, 0f, 8f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, .86f, 0f, 0f, 0f, 0f, 0f, 1f, 0f))
+            10 -> { m.setSaturation(1.35f); m.postConcat(ColorMatrix(floatArrayOf(1.12f, 0f, 0f, 0f, -15f, 0f, 1.12f, 0f, 0f, -15f, 0f, 0f, 1.12f, 0f, -15f, 0f, 0f, 0f, 1f, 0f))) }
+            11 -> m.set(floatArrayOf(1.06f, 0f, 0f, 0f, 6f, 0f, 1.02f, 0f, 0f, 4f, 0f, 0f, .96f, 0f, 0f, 0f, 0f, 0f, 1f, 0f))
         }
         return m
     }
@@ -214,10 +252,9 @@ class MainActivity : ComponentActivity() {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
         ov = OverlayView(this)
-        hint = TextView(this).apply {
-            setTextColor(Color.WHITE); textSize = 15f; gravity = Gravity.CENTER
-            setPadding(dp(14), dp(8), dp(14), dp(8)); setBackgroundColor(Color.argb(130, 14, 17, 22))
-            text = "Aponte para algo e siga as dicas"
+        flashView = View(this).apply { setBackgroundColor(Color.WHITE); alpha = 0f }
+        cdText = TextView(this).apply {
+            textSize = 96f; setTextColor(Color.WHITE); setShadowLayer(12f, 0f, 0f, Color.BLACK); visibility = View.GONE
         }
         expBar = SeekBar(this).apply {
             visibility = View.GONE
@@ -232,7 +269,7 @@ class MainActivity : ComponentActivity() {
         grainBar = SeekBar(this).apply {
             max = 100; visibility = View.GONE
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, u: Boolean) { grain = p / 100f; ov.grain = grain; ov.invalidate() }
+                override fun onProgressChanged(sb: SeekBar?, p: Int, u: Boolean) { grain = p / 100f; ov.grain = grain }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
@@ -244,20 +281,21 @@ class MainActivity : ComponentActivity() {
         }
         area.addView(pv, FrameLayout.LayoutParams(mp, mp))
         area.addView(ov, FrameLayout.LayoutParams(mp, mp))
-        area.addView(hint, FrameLayout.LayoutParams(mp, wc, Gravity.TOP))
+        area.addView(flashView, FrameLayout.LayoutParams(mp, mp))
+        area.addView(cdText, FrameLayout.LayoutParams(wc, wc, Gravity.CENTER))
         area.addView(grainBar, FrameLayout.LayoutParams((w * .8f).toInt(), wc, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(64) })
         area.addView(expBar, FrameLayout.LayoutParams((w * .8f).toInt(), wc, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(64) })
         area.addView(zoomRow, FrameLayout.LayoutParams(wc, wc, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(12) })
         root.addView(area, LinearLayout.LayoutParams(w, h))
 
         val ctrl = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
-        val shutter = View(this).apply {
+        shutterView = View(this).apply {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke(dp(5), Color.argb(120, 255, 255, 255)) }
             setOnClickListener { shoot() }
         }
         val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         row.addView(cell(round("◐") { toggleFilters() }, 48), LinearLayout.LayoutParams(0, dp(96), 1f))
-        row.addView(cell(shutter, 74), LinearLayout.LayoutParams(0, dp(96), 1f))
+        row.addView(cell(shutterView, 74), LinearLayout.LayoutParams(0, dp(96), 1f))
         row.addView(cell(round("⟳") { front = !front; start() }, 48), LinearLayout.LayoutParams(0, dp(96), 1f))
         ctrl.addView(row, LinearLayout.LayoutParams(w, dp(96)))
 
@@ -286,8 +324,30 @@ class MainActivity : ComponentActivity() {
         setFilter(0, false)
         buildZoom()
         ov.onTap = { x, y -> focusAt(x, y) }
+        ov.onPinch = { f ->
+            val z = (zoom * f).coerceIn(minZ, max(minZ, maxZ))
+            zoomPause = System.currentTimeMillis() + 6000
+            zoomGoal = z
+            applyZoom(z)
+        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) start()
         else askCam.launch(Manifest.permission.CAMERA)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        lastFrameNs = 0L
+        Choreographer.getInstance().postFrameCallback(frame)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        Choreographer.getInstance().removeFrameCallback(frame)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) { shoot(); return true }
+        return super.onKeyDown(keyCode, event)
     }
 
     private fun toggleFilters() {
@@ -308,10 +368,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setAi(on: Boolean) {
-        ai = on; userFilter = false; hasBox = false; stable = 0
-        ov.box = null; ov.ok = false
+        ai = on; userFilter = false; stable = 0; goal = null; dispInit = false
+        zoomGoal = zoom
+        ov.box = null; ov.ok = false; ov.aim = false; ov.label = ""
         lit(aiBtn, on)
-        hint.visibility = if (on) View.VISIBLE else View.GONE
         ov.invalidate()
     }
 
@@ -326,8 +386,8 @@ class MainActivity : ComponentActivity() {
             val an = ImageAnalysis.Builder().setTargetAspectRatio(AspectRatio.RATIO_4_3).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
             an.setAnalyzer(ana) { img -> analyze(img) }
             p.unbindAll()
-            zoom = 1f
-            hasBox = false
+            zoom = 1f; zoomGoal = 1f; zoomRef = 1f
+            goal = null; dispInit = false
             val c = p.bindToLifecycle(this, if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA, pr, cap, an)
             cam = c
             val es = c.cameraInfo.exposureState
@@ -344,14 +404,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun buildZoom() {
-        zoomRow.removeAllViews(); zchips.clear()
+        zoomRow.removeAllViews(); zchips.clear(); zHi = -1
         val vals = ArrayList<Float>()
         if (minZ < .95f) vals.add(max(.6f, minZ))
         vals.add(1f)
         for (z in listOf(2f, 3f, 5f, 10f)) { if (maxZ >= z) vals.add(z) }
         for (z in vals) {
             val label = if (z < 1f) "." + (z * 10f + .5f).toInt() else if (z == 1f) "1x" else "${z.toInt()}"
-            val c = chip(label) { zoomPause = System.currentTimeMillis() + 5000; setZoom(z) }
+            val c = chip(label) { zoomPause = System.currentTimeMillis() + 6000; zoomGoal = z.coerceIn(minZ, max(minZ, maxZ)) }
             c.tag = z
             zchips.add(c); zoomRow.addView(c, lp())
         }
@@ -359,10 +419,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun hiliteZoom() {
-        for (c in zchips) { val z = c.tag as Float; mark(c, abs(z - zoom) < .15f * z) }
+        var bi = -1
+        var bd = 1e9f
+        zchips.forEachIndexed { i, c -> val d = abs((c.tag as Float) - zoom); if (d < bd) { bd = d; bi = i } }
+        if (bi == zHi) return
+        zHi = bi
+        zchips.forEachIndexed { i, c -> mark(c, i == bi) }
     }
 
-    private fun setZoom(z: Float) {
+    private fun applyZoom(z: Float) {
         zoom = z.coerceIn(minZ, max(minZ, maxZ))
         cam?.cameraControl?.setZoomRatio(zoom)
         hiliteZoom()
@@ -375,27 +440,29 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun suggest(l: List<String>, mean: Float): Int {
-        val t = l.map { it.lowercase() }
-        fun has(vararg k: String) = t.any { s -> k.any { s.contains(it) } }
+        val w = HashSet<String>()
+        for (x in l) for (p in x.lowercase().split(" ", "-")) w.add(p)
+        fun has(vararg k: String) = k.any { w.contains(it) }
         return when {
             has("sunset", "sunrise", "dusk", "dawn") -> 9
-            has("food", "dish", "cuisine", "meal", "fruit", "dessert", "vegetable", "cake", "pizza") -> 1
-            has("person", "face", "smile", "skin", "selfie", "hair", "head", "forehead", "cheek", "beard") -> 3
-            has("sky", "cloud", "sea", "ocean", "water", "beach", "lake", "snow", "mountain") -> 8
-            has("flower", "plant", "tree", "leaf", "grass", "garden", "nature") -> 1
-            has("building", "architecture", "city", "street", "tower", "bridge", "skyscraper") -> 2
+            has("person", "face", "smile", "skin", "selfie", "hair", "forehead", "cheek", "beard", "eyebrow", "lip", "nose", "chin") -> 3
+            has("food", "dish", "cuisine", "meal", "fruit", "dessert", "vegetable", "cake", "pizza", "drink") -> 1
+            has("landscape", "sky", "cloud", "mountain", "hill", "field", "horizon", "nature", "grassland", "valley", "sea", "ocean", "beach", "lake", "water", "snow", "forest", "tree", "plant", "flower", "grass", "garden") -> 10
+            has("room", "interior", "ceiling", "floor", "furniture", "wall", "bedroom", "kitchen", "couch", "table", "chair") -> 11
+            has("building", "architecture", "city", "street", "tower", "bridge", "skyscraper", "house", "facade", "car", "vehicle") -> 2
             mean < .18f -> 4
             else -> 0
         }
     }
 
-    private fun sceneName(s: Int) = when (s) {
-        1 -> "cores vivas"; 2 -> "cidade"; 3 -> "pessoa"; 4 -> "pouca luz"; 8 -> "céu ou água"; 9 -> "pôr do sol"; else -> "cena comum"
+    private fun ptLabel(l: List<String>): String {
+        for (x in l) { val v = pt[x.lowercase()]; if (v != null) return v }
+        return l.firstOrNull() ?: ""
     }
 
     private fun analyze(img: ImageProxy) {
         val now = System.currentTimeMillis()
-        if (!ai || busy || now - lastT < 350) { img.close(); return }
+        if (!ai || busy || now - lastT < 120) { img.close(); return }
         busy = true; lastT = now
         val rot = img.imageInfo.rotationDegrees
         val bmp: Bitmap? = try { img.toBitmap() } catch (e: Exception) { null } finally { img.close() }
@@ -420,44 +487,53 @@ class MainActivity : ComponentActivity() {
             val sd = sqrt(vr / g.size)
 
             val s = FloatArray(gw * gh)
-            var sw = 0f; var sx = 0f; var sy = 0f
+            var sw = 0f
             for (j in 1 until gh - 1) for (i in 1 until gw - 1) {
                 val e = abs(g[j * gw + i + 1] - g[j * gw + i - 1]) + abs(g[(j + 1) * gw + i] - g[(j - 1) * gw + i])
-                val dc = hypot(i / (gw - 1f) - .5f, j / (gh - 1f) - .5f)
-                val wt = (e * 3f + abs(g[j * gw + i] - mean)) * (1f - .6f * dc)
-                s[j * gw + i] = wt; sw += wt; sx += wt * i / (gw - 1f); sy += wt * j / (gh - 1f)
+                val wt = e * 3f + abs(g[j * gw + i] - mean)
+                s[j * gw + i] = wt; sw += wt
             }
-            var fb: RectF? = null
+            var win: RectF? = null
             if (sw > .01f) {
-                val cx = sx / sw
-                val cy = sy / sw
-                var vx = 0f; var vy = 0f
-                for (j in 1 until gh - 1) for (i in 1 until gw - 1) {
-                    val wt = s[j * gw + i]
-                    val p = i / (gw - 1f) - cx
-                    val q = j / (gh - 1f) - cy
-                    vx += wt * p * p; vy += wt * q * q
+                val wc = 16
+                val hc = 21
+                val sat = FloatArray((gw + 1) * (gh + 1))
+                for (j in 0 until gh) for (i in 0 until gw) {
+                    sat[(j + 1) * (gw + 1) + i + 1] = s[j * gw + i] + sat[j * (gw + 1) + i + 1] + sat[(j + 1) * (gw + 1) + i] - sat[j * (gw + 1) + i]
                 }
-                val hx = (2f * sqrt(vx / sw)).coerceIn(.1f, .5f)
-                val hy = (2f * sqrt(vy / sw)).coerceIn(.1f, .5f)
-                fb = RectF(cx - hx, cy - hy, cx + hx, cy + hy)
+                var best = -1f
+                var bi = 0
+                var bj = 0
+                for (j in 0..(gh - hc)) for (i in 0..(gw - wc)) {
+                    val tot = sat[(j + hc) * (gw + 1) + i + wc] - sat[j * (gw + 1) + i + wc] - sat[(j + hc) * (gw + 1) + i] + sat[j * (gw + 1) + i]
+                    val ccx = (i + wc / 2f) / gw - .5f
+                    val ccy = (j + hc / 2f) / gh - .5f
+                    val score = tot * (1f - .5f * hypot(ccx, ccy))
+                    if (score > best) { best = score; bi = i; bj = j }
+                }
+                win = RectF(bi.toFloat() / gw, bj.toFloat() / gh, (bi + wc).toFloat() / gw, (bj + hc).toFloat() / gh)
             }
-            val fallback = fb
+            val fallback = win
 
             val inp = InputImage.fromBitmap(up, 0)
+            val runLabel = now - lastLabelT > 1500
+            if (runLabel) lastLabelT = now
             val tf = faceDet.process(inp)
             val tobj = objDet.process(inp)
-            val tl = labeler.process(inp)
+            val tl = if (runLabel) labeler.process(inp) else null
             val ex = ContextCompat.getMainExecutor(this)
-            var pending = 3
+            var pending = if (runLabel) 3 else 2
             fun done() {
                 pending--
                 if (pending == 0) {
                     try {
                         val faces: List<Face> = if (tf.isSuccessful) (tf.result ?: emptyList()) else emptyList()
                         val objs: List<DetectedObject> = if (tobj.isSuccessful) (tobj.result ?: emptyList()) else emptyList()
-                        val labs: List<ImageLabel> = if (tl.isSuccessful) (tl.result ?: emptyList()) else emptyList()
-                        onAi(faces, objs, labs, uw, uh, mean, sd, fallback)
+                        if (tl != null && tl.isSuccessful) {
+                            val labs: List<ImageLabel> = tl.result ?: emptyList()
+                            labels = labs.sortedByDescending { it.confidence }.map { it.text }
+                        }
+                        onAi(faces, objs, uw, uh, mean, sd, fallback)
                     } finally {
                         busy = false
                         up.recycle()
@@ -466,98 +542,136 @@ class MainActivity : ComponentActivity() {
             }
             tf.addOnCompleteListener(ex) { done() }
             tobj.addOnCompleteListener(ex) { done() }
-            tl.addOnCompleteListener(ex) { done() }
+            tl?.addOnCompleteListener(ex) { done() }
         } catch (e: Exception) {
             busy = false
         }
     }
 
-    private fun onAi(faces: List<Face>, objs: List<DetectedObject>, labs: List<ImageLabel>, uw: Float, uh: Float, mean: Float, sd: Float, fb: RectF?) {
+    private fun compose(cx: Float, cy: Float, sw: Float, sh: Float, face: Boolean): RectF {
+        val bh = (max(sw, sh) / (if (face) .42f else .5f)).coerceIn(.4f, .85f)
+        if (abs(cx - .5f) > .08f) sideX = if (cx < .5f) 1f / 3f else 2f / 3f
+        if (abs(cy - .5f) > .08f) sideY = if (cy < .5f) 1f / 3f else 2f / 3f
+        val fx = if (face) .5f else sideX
+        val fy = if (face) .38f else sideY
+        val l = (cx - fx * bh).coerceIn(0f, 1f - bh)
+        val t = (cy - fy * bh).coerceIn(0f, 1f - bh)
+        return RectF(l, t, l + bh, t + bh)
+    }
+
+    private fun onAi(faces: List<Face>, objs: List<DetectedObject>, uw: Float, uh: Float, mean: Float, sd: Float, win: RectF?) {
         if (!ai) return
         lastMean = mean; lastSd = sd
-        sug = suggest(labs.map { it.text }, mean)
+        sug = suggest(labels, mean)
         if (sug == lastSug) stable++ else { lastSug = sug; stable = 0 }
         if (!userFilter && stable >= 2 && filter != sug) setFilter(sug, false)
         autoExposure(mean)
-        val fi = if (userFilter) filter else sug
-        aiText = "✨ IA: " + sceneName(sug) + " · filtro " + names[fi] + (if (curEv != 0) " · exposição " + (if (curEv > 0) "+" else "") + curEv else "")
 
-        var kind = "cena"
-        var rect: RectF? = null
+        var box: RectF? = null
+        var name = ptLabel(labels)
         if (faces.isNotEmpty()) {
-            kind = "rosto"
             val u = RectF(faces[0].boundingBox)
             for (f in faces) u.union(RectF(f.boundingBox))
-            val bw = u.width() * 1.8f
-            val bh = u.height() * 2.8f
-            val top = u.top - u.height() * .4f
-            rect = RectF(u.centerX() - bw / 2f, top, u.centerX() + bw / 2f, top + bh)
-        } else if (objs.isNotEmpty()) {
-            kind = "objeto"
-            val o = objs.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }
-            if (o != null) rect = RectF(o.boundingBox)
-        } else if (fb != null) {
-            rect = RectF(fb.left * uw, fb.top * uh, fb.right * uw, fb.bottom * uh)
+            box = compose(u.centerX() / uw, u.centerY() / uh, u.width() / uw, u.height() / uh, true)
+            name = if (faces.size > 1) "Pessoas" else "Pessoa"
+        } else {
+            var best: DetectedObject? = null
+            var bs = 0f
+            for (o in objs) {
+                val b = o.boundingBox
+                val a = b.width() * b.height() / (uw * uh)
+                if (a < .02f) continue
+                val sc = a * (1.5f - hypot(b.exactCenterX() / uw - .5f, b.exactCenterY() / uh - .5f))
+                if (sc > bs) { bs = sc; best = o }
+            }
+            val o = best
+            if (o != null) {
+                val b = o.boundingBox
+                box = compose(b.exactCenterX() / uw, b.exactCenterY() / uh, b.width() / uw, b.height() / uh, false)
+            } else if (win != null) {
+                box = RectF(win)
+            }
         }
-        val rc = rect
-        if (rc == null) {
-            ov.box = null; ov.ok = false; hasBox = false
-            hint.text = "Procurando um assunto…\n" + aiText
-            ov.invalidate()
+        val bx = box ?: return
+        if (front) { val x = 1f - bx.right; bx.right = 1f - bx.left; bx.left = x }
+        setGoal(bx, name)
+    }
+
+    private fun setGoal(n: RectF, name: String) {
+        val now = System.currentTimeMillis()
+        val g = goal
+        if (g == null) {
+            goal = RectF(n)
+        } else {
+            val f = if (zoomRef > 0f) zoom / zoomRef else 1f
+            val ol = .5f + (g.left - .5f) * f
+            val ot = .5f + (g.top - .5f) * f
+            val orr = .5f + (g.right - .5f) * f
+            val ob = .5f + (g.bottom - .5f) * f
+            goal = RectF(ol + (n.left - ol) * .6f, ot + (n.top - ot) * .6f, orr + (n.right - orr) * .6f, ob + (n.bottom - ob) * .6f)
+        }
+        zoomRef = zoom
+        goalT = now
+        tagName = name
+        val gr = goal ?: return
+        val fill = max(gr.width(), gr.height()).coerceAtLeast(.2f)
+        val dist = hypot(gr.centerX() - .5f, (gr.centerY() - .5f) * 4f / 3f)
+        if (dist < .10f) {
+            alignedAt = now
+            if (now > zoomPause) zoomGoal = (zoom * .9f / fill).coerceIn(minZ, min(5f, max(minZ, maxZ)))
+        } else if (zoomGoal > 1.05f && now - alignedAt > 1200 && now > zoomPause) {
+            zoomGoal = 1f
+        }
+    }
+
+    private fun tick(dt: Float) {
+        if (abs(zoomGoal - zoom) > .003f) applyZoom(zoom + (zoomGoal - zoom) * (1f - exp(-dt * 5f)))
+        val now = System.currentTimeMillis()
+        val g = goal
+        if (g != null && now - goalT > 1600) {
+            goal = null
+            if (now > zoomPause) zoomGoal = 1f
+        }
+        val gg = goal
+        if (!ai || gg == null) {
+            dispInit = false
+            if (ov.box != null) { ov.box = null; ov.aim = false; ov.ok = false; ov.label = ""; ov.invalidate() }
             return
         }
-        var l = (rc.left / uw).coerceIn(0f, 1f)
-        var r = (rc.right / uw).coerceIn(0f, 1f)
-        val t = (rc.top / uh).coerceIn(0f, 1f)
-        val b = (rc.bottom / uh).coerceIn(0f, 1f)
-        if (front) { val x = 1f - r; r = 1f - l; l = x }
-        applyBox(l, t, r, b, kind, mean)
+        val f = if (zoomRef > 0f) zoom / zoomRef else 1f
+        val tl = .5f + (gg.left - .5f) * f
+        val tt = .5f + (gg.top - .5f) * f
+        val tr = .5f + (gg.right - .5f) * f
+        val tb = .5f + (gg.bottom - .5f) * f
+        if (!dispInit) {
+            disp.set(tl, tt, tr, tb); dispInit = true
+        } else {
+            val a = 1f - exp(-dt * 14f)
+            disp.set(disp.left + (tl - disp.left) * a, disp.top + (tt - disp.top) * a, disp.right + (tr - disp.right) * a, disp.bottom + (tb - disp.bottom) * a)
+        }
+        val w = ov.width.toFloat()
+        val h = ov.height.toFloat()
+        ov.box = RectF(disp.left * w, disp.top * h, disp.right * w, disp.bottom * h)
+        val fill = max(disp.width(), disp.height())
+        val dist = hypot(disp.centerX() - .5f, (disp.centerY() - .5f) * 4f / 3f)
+        val aligned = dist < .10f
+        val okNow = aligned && fill > .78f
+        if (okNow && !ov.ok) ov.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        ov.ok = okNow
+        ov.aim = !aligned
+        ov.label = tagName
+        ov.invalidate()
     }
 
     private fun autoExposure(mean: Float) {
         val now = System.currentTimeMillis()
         if (now < evPause || now - lastEvT < 1200 || expHi == expLo) return
-        val d = ln(.45f / mean.coerceAtLeast(.03f)) / ln(2f)
+        val d = ln(.5f / mean.coerceAtLeast(.03f)) / ln(2f)
         if (abs(d) < .35f) return
-        val steps = Math.round(d / expStep * .6f)
+        val steps = Math.round(d / expStep * .5f)
         if (steps == 0) return
         lastEvT = now
-        setEv(curEv + steps)
-    }
-
-    private fun target(kind: String, fill: Float, cx: Float, cy: Float): Pair<Float, Float> = when {
-        kind == "rosto" -> Pair(.5f, .45f)
-        fill > .6f -> Pair(.5f, .5f)
-        else -> Pair(if (cx < .5f) 1f / 3 else 2f / 3, if (cy < .5f) 1f / 3 else 2f / 3)
-    }
-
-    private fun applyBox(l: Float, t: Float, r: Float, b: Float, kind: String, mean: Float) {
-        curKind = kind
-        val k = if (hasBox) .3f else 1f
-        bx.set(bx.left + (l - bx.left) * k, bx.top + (t - bx.top) * k, bx.right + (r - bx.right) * k, bx.bottom + (b - bx.bottom) * k)
-        hasBox = true
-        val w = ov.width.toFloat()
-        val h = ov.height.toFloat()
-        ov.box = RectF(bx.left * w, bx.top * h, bx.right * w, bx.bottom * h)
-        val fill = max(bx.width(), bx.height()).coerceAtLeast(.05f)
-        val want = if (kind == "rosto") .6f else .7f
-        if (System.currentTimeMillis() > zoomPause && (fill < want - .15f || fill > want + .2f)) {
-            setZoom(min(5f, zoom * (want / fill).pow(.2f)))
-        }
-        val tg = target(kind, fill, bx.centerX(), bx.centerY())
-        val dx = bx.centerX() - tg.first
-        val dy = bx.centerY() - tg.second
-        val good = abs(dx) < .08f && abs(dy) < .08f && fill in .35f..1f
-        ov.ok = good
-        val tip = when {
-            mean < .12f -> "Muito escuro: ligue o flash ou procure luz"
-            good -> "Perfeito 👌"
-            abs(dx) >= .08f -> if (dx > 0) "Mova o celular para a direita ➡" else "⬅ Mova o celular para a esquerda"
-            dy > 0 -> "Incline o celular para baixo ⬇"
-            else -> "Incline o celular para cima ⬆"
-        }
-        hint.text = tip + "\n" + aiText
-        ov.invalidate()
+        setEv((curEv + steps).coerceIn(-3, 3))
     }
 
     private fun toast(t: String) = runOnUiThread { Toast.makeText(this, t, Toast.LENGTH_SHORT).show() }
@@ -565,19 +679,41 @@ class MainActivity : ComponentActivity() {
     private fun shoot() {
         val c = ic ?: return
         c.flashMode = listOf(ImageCapture.FLASH_MODE_OFF, ImageCapture.FLASH_MODE_AUTO, ImageCapture.FLASH_MODE_ON)[flashI]
-        val go = {
-            c.takePicture(bg, object : ImageCapture.OnImageCapturedCallback() {
-                override fun onCaptureSuccess(image: ImageProxy) {
-                    val rot = image.imageInfo.rotationDegrees
-                    val src = image.toBitmap()
-                    image.close()
-                    save(src, rot)
-                }
-                override fun onError(exception: ImageCaptureException) { toast("Não consegui tirar a foto") }
-            })
-        }
         val sec = listOf(0, 2, 5, 10)[timerI]
-        if (sec > 0) { toast("Foto em $sec segundos"); handler.postDelayed({ go() }, sec * 1000L) } else go()
+        if (sec > 0) countdown(sec) { capture(c) } else capture(c)
+    }
+
+    private fun countdown(n: Int, then: () -> Unit) {
+        if (n <= 0) { cdText.visibility = View.GONE; then(); return }
+        cdText.text = n.toString()
+        cdText.visibility = View.VISIBLE
+        handler.postDelayed({ countdown(n - 1, then) }, 1000)
+    }
+
+    private fun capture(c: ImageCapture) {
+        shutterView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        flashView.alpha = .85f
+        flashView.animate().alpha(0f).setDuration(240).start()
+        c.takePicture(bg, object : ImageCapture.OnImageCapturedCallback() {
+            override fun onCaptureSuccess(image: ImageProxy) {
+                val rot = image.imageInfo.rotationDegrees
+                val src = image.toBitmap()
+                image.close()
+                save(src, rot)
+            }
+            override fun onError(exception: ImageCaptureException) { toast("Não consegui tirar a foto") }
+        })
+    }
+
+    private fun currentGoal(): RectF? {
+        val g = goal ?: return null
+        val f = if (zoomRef > 0f) zoom / zoomRef else 1f
+        val l = (.5f + (g.left - .5f) * f).coerceIn(0f, 1f)
+        val t = (.5f + (g.top - .5f) * f).coerceIn(0f, 1f)
+        val r = (.5f + (g.right - .5f) * f).coerceIn(0f, 1f)
+        val b = (.5f + (g.bottom - .5f) * f).coerceIn(0f, 1f)
+        if (r - l < .3f || b - t < .3f) return null
+        return RectF(l, t, r, b)
     }
 
     private fun save(src: Bitmap, rot: Int) {
@@ -587,15 +723,7 @@ class MainActivity : ComponentActivity() {
         val name = "Enquadra_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         out(upright, null, fmat(filter), name)
         if (ai) {
-            var crop: RectF? = null
-            if (hasBox && !ov.ok) {
-                val fill = max(bx.width(), bx.height())
-                val tg = target(curKind, fill, bx.centerX(), bx.centerY())
-                val sc = .8f
-                val x0 = (bx.centerX() - tg.first * sc).coerceIn(0f, 1f - sc)
-                val y0 = (bx.centerY() - tg.second * sc).coerceIn(0f, 1f - sc)
-                crop = RectF(x0, y0, x0 + sc, y0 + sc)
-            }
+            val crop = if (ov.ok) null else currentGoal()
             val cm = ColorMatrix(fmat(if (userFilter) filter else sug))
             cm.postConcat(enhance(lastMean, lastSd))
             out(upright, crop, cm, name + "_IA")
